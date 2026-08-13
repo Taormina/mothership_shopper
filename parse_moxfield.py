@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """
-Parse a Moxfield/MTGO/Arena plain-text deck export and emit
-"<count> <name>" per line to stdout.
+Parse a Moxfield/MTGO/Arena plain-text deck export into (count, name) pairs.
 
 Usage:
     python3 parse_moxfield.py deck.txt
     python3 parse_moxfield.py < deck.txt
     pbpaste | python3 parse_moxfield.py
-    python3 parse_moxfield.py deck.txt | python3 build_bookmarklet.py | pbcopy
 """
 
 import re
@@ -35,13 +33,13 @@ LINE_RE = re.compile(
 
 
 def parse(text):
-    """Return (cards, unparsed).
+    """Return a list of (count, name) in input order.
 
-    cards is a list of (count, name). unparsed is a list of the raw lines that
-    matched nothing — the caller must surface these; they are misses, not noise.
+    A line that matches nothing comes back as (None, raw_line). That is a miss,
+    not noise — the caller must surface it — and there is no trustworthy count
+    to report, so None stands in rather than a fabricated 1.
     """
     out = []
-    unparsed = []
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -57,12 +55,10 @@ def parse(text):
             continue
         m = LINE_RE.match(line)
         if not m:
-            unparsed.append(line)
+            out.append((None, line))
             continue
-        count = int(m.group("count"))
-        name = m.group("name").strip()
-        out.append((count, name))
-    return out, unparsed
+        out.append((int(m.group("count")), m.group("name").strip()))
+    return out
 
 
 def main():
@@ -71,11 +67,11 @@ def main():
             text = f.read()
     else:
         text = sys.stdin.read()
-    cards, unparsed = parse(text)
-    for count, name in cards:
-        print(f"{count} {name}")
-    for line in unparsed:
-        print(f"# unparsed: {line!r}", file=sys.stderr)
+    for count, name in parse(text):
+        if count is None:
+            print(f"# unparsed: {name!r}", file=sys.stderr)
+        else:
+            print(f"{count} {name}")
 
 
 if __name__ == "__main__":

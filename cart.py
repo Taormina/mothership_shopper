@@ -26,48 +26,49 @@ def log(message):
 
 
 def main():
-    cards, unparsed = parse(sys.stdin.read())
+    lines = parse(sys.stdin.read())
 
-    if not cards and not unparsed:
+    if not lines:
         log("empty deck list on stdin")
         return 1
 
-    log(f"resolving {len(cards)} cards")
-    resolutions = resolve_cards(cards, log=log)
+    log(f"resolving {len(lines)} lines")
+    resolutions = resolve_cards(lines, log=log)
 
     try:
         cart = build_cart(resolutions, log=log)
     except MothershipError as exc:
         log(f"\ncart creation failed: {exc}")
         # Nothing made it into a cart, so the whole list is still outstanding.
-        # Emit all of it — skips included. The run failed; hand back everything.
-        for count, name in cards:
-            print(f"{count} {name}")
-        for line in unparsed:
-            print(line)
+        # Emit all of it — skipped basics included. The run failed; hand it back.
+        for resolution in resolutions:
+            print(resolution.miss_line)
         return 1
 
-    all_misses = misses(resolutions)
+    all_misses = misses(cart.resolutions)
 
     # stdout: the miss list, and nothing else.
     for resolution in all_misses:
-        print(f"{resolution.count} {resolution.name}")
-    for line in unparsed:
-        print(line)
+        print(resolution.miss_line)
 
     # stderr: everything a human wants to read.
     log("")
+    skipped = [r for r in cart.resolutions if r.status == "skipped"]
+    wanted = len(cart.resolutions) - len(skipped)
     if cart.added:
-        log(f"added {len(cart.added)} of {len(cards)} cards -- ${cart.total / 100:.2f} {cart.currency}")
+        log(
+            f"added {len(cart.added)} of {wanted} cards "
+            f"-- ${cart.total / 100:.2f} {cart.currency}"
+        )
     else:
         log("nothing could be added to a cart")
+    if skipped:
+        log(f"skipped {len(skipped)} basic lands")
 
-    if all_misses or unparsed:
-        log(f"missed {len(all_misses) + len(unparsed)} (on stdout):")
+    if all_misses:
+        log(f"missed {len(all_misses)} (on stdout):")
         for resolution in all_misses:
             log(f"  {resolution.name} -- {resolution.status}: {resolution.detail}")
-        for line in unparsed:
-            log(f"  {line!r} -- could not parse")
 
     for message in cart.messages:
         log(f"store message: {message}")
