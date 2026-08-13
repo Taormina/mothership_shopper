@@ -1,5 +1,7 @@
 # Mothership cart loader — implementation spec
 
+Why the tool works the way it does. `README.md` is how to run it.
+
 ## Objective
 
 Read a Magic: the Gathering deck list on stdin. Put every card into a cart at
@@ -88,9 +90,6 @@ Source: [Agent profiles and UCP negotiation](https://shopify.dev/docs/agents/pro
 - **stdout:** the miss list, as `1 Card Name` lines — pasteable directly into
   Card Kingdom or Manapool bulk entry.
 - **stderr:** the cart URL and progress logging.
-
-`python3 cart.py < deck.txt > misses.txt` captures the miss list and still
-prints the cart URL to the terminal.
 
 ### Resolution: one `search_catalog` call per card
 
@@ -285,8 +284,7 @@ rate-limited per IP and `agents.md` says to back off on 429.
   `Retry-After` when it is longer than our own wait. A 4xx is the store's
   considered answer; do not retry it.
 - **Do not paginate, do not retry a search.** Exactly one per card, `limit: 50`.
-- **Do not re-run against production to test.** The test suite is entirely
-  offline. Adding a live call to it is a bug.
+- **Do not re-run against production to test.** See Tests.
 - **One `create_cart` per run.** Never one per card.
 - **Clean up test carts.** Abandoned carts are real rows in their store. `cart.py`
   prints the cart id so a test run can be cancelled out of band.
@@ -319,24 +317,15 @@ section headers, `Nx` syntax, Arena `(SET) 123` suffixes, Moxfield `*F*` flags,
 `(count, name)`; a line that matched nothing comes back as `(None, raw_line)` so
 it can become an `unparsed` miss in input order.
 
-**`decks/`** — sample deck lists for manual runs.
-
 ## Tests
 
-`python3 -m unittest discover` from the repo root. Stdlib `unittest`, no
-dependencies, and **no network** — every response is a hand-built payload in the
-shapes documented above.
+Stdlib `unittest`, no dependencies, and **no network** — every response is a
+hand-built payload in the shapes documented above. Adding a live call to the
+suite is a bug: the store does not exist to be a test fixture.
 
-- `tests/test_parse.py` — deck-list syntax, including names that look like
-  syntax (`Fire // Ice`) and the unparsed passthrough
-- `tests/test_selection.py` — normalization, condition/foil/rarity ranking,
-  candidate filtering, and the four-term sort
-- `tests/test_cart.py` — reconciliation, the shared-variant pool, and the
-  guarantee that `build_cart` leaves its input alone
-- `tests/test_transport.py` — response unwrapping, malformed-payload handling,
-  and backoff
-- `tests/test_cli.py` — the stdout/stderr split, exit codes, and that no tool
-  beyond `search_catalog` and `create_cart` is ever called
+The "never touch checkout" rule at the top is enforced there, not merely
+asserted here — `tests/test_cli.py` fails if any tool beyond `search_catalog`
+and `create_cart` is called.
 
 ---
 
