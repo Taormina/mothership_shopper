@@ -35,7 +35,13 @@ LINE_RE = re.compile(
 
 
 def parse(text):
+    """Return (cards, unparsed).
+
+    cards is a list of (count, name). unparsed is a list of the raw lines that
+    matched nothing — the caller must surface these; they are misses, not noise.
+    """
     out = []
+    unparsed = []
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -51,13 +57,12 @@ def parse(text):
             continue
         m = LINE_RE.match(line)
         if not m:
-            # Unparseable line — skip silently (could be a header we didn't list)
-            print(f"# skipped: {raw!r}", file=sys.stderr)
+            unparsed.append(line)
             continue
         count = int(m.group("count"))
         name = m.group("name").strip()
         out.append((count, name))
-    return out
+    return out, unparsed
 
 
 def main():
@@ -66,8 +71,11 @@ def main():
             text = f.read()
     else:
         text = sys.stdin.read()
-    for count, name in parse(text):
+    cards, unparsed = parse(text)
+    for count, name in cards:
         print(f"{count} {name}")
+    for line in unparsed:
+        print(f"# unparsed: {line!r}", file=sys.stderr)
 
 
 if __name__ == "__main__":

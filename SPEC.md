@@ -1,4 +1,4 @@
-# Mothership cart loader — implementation spec (v1)
+# Mothership cart loader — implementation spec (v2)
 
 ## Objective
 
@@ -12,6 +12,11 @@ Target: macOS, current Python, `requests` acceptable.
 `create_checkout` / `update_checkout` / `complete_checkout`. Do not call them.
 Do not call `cancel_cart` or `cancel_checkout`. The deliverable stops at a
 populated cart.
+
+Note the wrinkle documented under [Browser handoff](#browser-handoff): we never
+call a checkout tool, but the URL Shopify hands back for the buyer is a checkout
+page. That is Shopify's handoff design, not a checkout call on our part. The
+buyer still approves payment themselves.
 
 ### v1 scope, and what comes later
 
@@ -38,123 +43,83 @@ selectors that break on a theme update.
 `Accept: application/json, text/event-stream`
 **Payload:** JSON-RPC 2.0
 
-### Verified on 2026-08-13
+### Verified end-to-end on 2026-08-13
 
-`tools/list` requires **no authentication and no agent profile**. Plain curl
-returns all 13 tool schemas. Confirm this still holds and read the live schemas
-rather than trusting the summary below.
+The full path — search, select, build cart, get a browser URL — was exercised
+live against the production store. It works. Everything below is observed
+behavior, not inference.
+
+`tools/list` requires no authentication and no agent profile. Plain curl returns
+all 13 tool schemas.
 
 | Tool | Required args | Role here |
 |---|---|---|
-| `search_catalog` | `meta`, `catalog` | find cards by name |
-| `lookup_catalog` | `meta`, `catalog` | batch lookup by identifier |
-| `get_product` | `meta`, `catalog` | full detail for one product |
-| `create_cart` | `meta`, `cart` | build the cart |
-| `update_cart` | `meta`, `cart`, `id` | add to existing cart |
+| `search_catalog` | `meta`, `catalog` | find cards by name — **the only name-based lookup** |
+| `create_cart` | `meta`, `cart` | build the cart, one call for the whole deck |
 | `get_cart` | `meta`, `id` | verify contents |
+| `lookup_catalog` | `meta`, `catalog` | **not usable here** — see below |
+| `get_product` | `meta`, `catalog` | **not needed** — search returns full variant detail |
 | everything else | — | **do not call** |
 
 `create_cart` takes `cart.line_items[]`, each `{quantity, item: {id}}` where
-`item.id` is a product variant ID.
-
-`search_catalog` takes `catalog.query`, plus optional `filters.available`
-(defaults true), `filters.price.{min,max}`, `pagination.{cursor,limit}`, and
-`context.{address_country, currency, language}`.
+`item.id` is a product variant GID (`gid://shopify/ProductVariant/…`).
 
 Prices are integer minor units paired with a currency code:
 `{"amount": 600, "currency": "USD"}` is $6.00.
 
 ---
 
-## Prerequisite: host a UCP platform profile
+## Agent profile: use Shopify's hosted fixture. Do not host anything.
 
-Every `tools/call` requires:
+Every `tools/call` requires a profile URI:
 
 ```json
-"meta": {"ucp-agent": {"profile": "https://<your-host>/ucp-profile.json"}}
+"meta": {"ucp-agent": {"profile": "https://shopify.dev/ucp/agent-profiles/2026-04-08/valid-with-capabilities.json"}}
 ```
 
-The store fetches and validates that URL. Two failure modes were observed live,
-which pin down what the validator actually checks:
+The store fetches that URL, validates it, and negotiates capabilities against
+it. This is not authentication — there is no key, no OAuth, no per-user
+identity. It is a capability handshake, and UCP is explicitly designed for
+"permissionless onboarding."
 
-| Profile served | Response |
+**Shopify hosts public profile fixtures for exactly this purpose.** Use
+`valid-with-capabilities.json` above: it declares `dev.ucp.shopping.cart`,
+`.catalog.search`, and `.catalog.lookup`, which covers everything this tool
+needs. It is served over HTTPS as `application/json` with
+`Cache-Control: public, max-age=3600` and no redirects — fully compliant with
+UCP's profile hosting rules.
+
+Confirmed working against `mothershipatx.com`: `search_catalog` and
+`create_cart` both return `status: "success"` with this profile. **No allowlist
+gating was observed.** The v1 warning about businesses maintaining pre-approved
+platform registries did not materialize here.
+
+Source: [Agent profiles and UCP negotiation](https://shopify.dev/docs/agents/profiles)
+and [Define your agent profile](https://shopify.dev/docs/agents/get-started/profile).
+
+### The validator ladder, for debugging
+
+Observed error responses, in the order the store checks them:
+
+| Profile sent | Response |
 |---|---|
-| URL with no UCP document | `-32001 profile_unreachable` |
-| Valid UCP JSON as `text/plain` | `-32001 profile_malformed: Invalid content type` |
+| absent, or `ucp-agent` empty | `-32001 invalid_profile_url` — "Missing profile uri" |
+| URL on an unreachable host | `-32001 profile_unreachable` — "Network error" |
+| valid UCP JSON as `text/plain` | `-32001 profile_malformed` — "Invalid content type" |
+| JSON, right content-type, no `ucp.version` | `-32001 version_unsupported` — "Missing ucp version" |
 
-So: **publicly fetchable over HTTPS, `Content-Type: application/json`, valid UCP
-platform-profile structure.** No API key, no OAuth, no per-user identity. The
-tool itself is the "platform" — publish one static file at one stable URL and
-every install points at it.
+### If you ever do want your own profile
 
-Per UCP Profile Requirements → Hosting, also comply with:
+`ucp-profile.json` in this repo is a minimal, structurally valid platform
+profile declaring only the three capabilities this tool uses. It is **not
+required** and is not currently used.
 
-- no 3xx redirects on the profile URL
-- `Cache-Control: public, max-age=60` or greater
-- never `private`, `no-store`, or `no-cache`
-- stable URL, no per-session or per-transaction content
-
-(Missing `Cache-Control` did not itself trigger rejection in testing — the
-request failed earlier, on content-type. Comply anyway; the spec requires it and
-enforcement may tighten.)
-
-This profile got as far as the content-type check and is a reasonable starting
-structure:
-
-```json
-{"ucp":{"version":"2026-04-08",
- "services":{"dev.ucp.shopping":[{"version":"2026-04-08",
-   "spec":"https://ucp.dev/2026-04-08/specification/overview","transport":"mcp",
-   "schema":"https://ucp.dev/2026-04-08/services/shopping/mcp.openrpc.json"}]},
- "capabilities":{
-   "dev.ucp.shopping.cart":[{"version":"2026-04-08",
-     "spec":"https://ucp.dev/2026-04-08/specification/cart",
-     "schema":"https://ucp.dev/2026-04-08/schemas/shopping/cart.json"}],
-   "dev.ucp.shopping.catalog.search":[{"version":"2026-04-08",
-     "spec":"https://ucp.dev/2026-04-08/specification/catalog",
-     "schema":"https://ucp.dev/2026-04-08/schemas/shopping/catalog_search.json"}]}}}
-```
-
-Model it against the store's own live profile at
-`https://mothershipatx.com/.well-known/ucp` and the normative structure at
-`https://ucp.dev/2026-04-08/specification/overview/`.
-
-**Caveat:** the UCP spec says businesses MAY maintain allowlists of pre-approved
-platforms and "retain full control over their access policies." A structurally
-correct profile is necessary but may not be sufficient. If calls still fail with
-`-32001` after the profile validates, Shopify is gating unknown platforms —
-report that and stop rather than working around it.
-
----
-
-## Open questions — answer these before writing the implementation
-
-Testing stopped at the profile-hosting step. These three are unresolved and each
-can change the design.
-
-**1. Does the cart hand off to a browser?**
-The buyer needs a cart they can open and pay from. This is the entire point of
-the tool. Unknown what `create_cart` returns and whether it includes a URL that
-transfers the cart into the buyer's own browser session. Call `create_cart` with
-one cheap variant, inspect the full response for a cart URL / `continue_url` /
-permalink, open it, confirm the item is there.
-
-If no such URL exists, stop and report. Do not build around it.
-
-**2. Is it additive?**
-Non-destructive is a hard requirement — buyers may have unrelated items in the
-cart already. Test against a pre-populated cart.
-
-**3. Does the catalog carry the data the sort needs?**
-The selection logic needs, per variant: price, availability, condition, foil,
-rarity. On the HTML storefront condition and foil come from the variant title
-(`"Near Mint Foil"`) and rarity from the product's `tags` array. Unknown whether
-`search_catalog` exposes variant-level detail or whether a second hop through
-`get_product` / `lookup_catalog` is needed, and whether Shopify tags survive
-into UCP. This determines request volume for the whole run.
-
-If rarity is not exposed, drop it from the sort and say so. Do not substitute a
-proxy for it.
+The only reason to adopt it: `valid-with-capabilities.json` is a Shopify test
+fixture, so it carries a standing risk of being changed or withdrawn, and it
+declares capabilities we don't use (checkout, order, fulfillment). Self-hosting
+removes that dependency at the cost of needing a public HTTPS host that serves
+`application/json` with `Cache-Control: public, max-age≥60` and no redirects.
+Not worth doing for v1.
 
 ---
 
@@ -169,19 +134,68 @@ proxy for it.
 - **stderr:** the cart URL and progress logging.
 
 `python3 cart.py < deck.txt > misses.txt` writes the miss file and still prints
-the cart URL to the terminal. Propose an alternative if you have a better one;
-do not silently pick one.
+the cart URL to the terminal. This holds; no better alternative was found.
+
+### Resolution: one `search_catalog` call per card
+
+**`lookup_catalog` cannot be used to resolve names.** It accepts product and
+variant GIDs only, max 10 per request. There is no batch name lookup anywhere in
+the API. The v1 assumption that it could batch the deck was wrong.
+
+**`get_product` is not needed.** `search_catalog` already returns complete
+variant detail inline — price, availability, condition, foil, and rarity all
+arrive in the search response. No second hop.
+
+So: one search call per card, then **one** `create_cart` call for the whole
+deck. That is the request budget.
+
+#### Pagination and payload size
+
+`pagination.limit` defaults to 10. Observed behavior on "Lightning Bolt":
+
+| limit | payload | exact-name matches |
+|---|---|---|
+| 50 | 845 KB | 6 |
+| 100 | 1.6 MB | 6 |
+| 250 | timed out (>45 s) | — |
+
+Exact-name matches usually **saturate well before the limit** — relevance
+ranking puts them first, and raising the limit past ~50 only adds unrelated
+cards (Lightning Bolt → Negate, Spell Snare, etc.). `has_next_page` stays true
+regardless; do not page until exhausted, you will download the catalog.
+
+**Use `limit: 50` and take one page.** Budget ~500–850 KB per card; a 100-card
+deck moves ~50–85 MB. That is a lot of bandwidth to pull from a small store —
+see [Being a good citizen](#being-a-good-citizen).
+
+#### No retries, no second opinions
+
+`filters.available` defaults to true, which drops sold-out products wholesale. A
+card the store stocks but is out of every printing of therefore looks identical
+to one they never carried.
+
+**That is fine. Do not chase the difference.** Both mean the buyer cannot get it
+here, which is the only fact the miss list encodes. Distinguishing them costs a
+second search per miss and buys nothing.
+
+One search per card. One page. Declare the miss and move on.
 
 ### Selection
 
-Find every catalog entry whose **normalized title exactly equals the normalized
-card name**. Normalize by stripping `[Set Name]` brackets and
+Find every product in the search result whose **normalized title exactly equals
+the normalized card name**. Normalize by stripping `[Set Name]` brackets and
 `(Borderless)`-style parens, trimming, lowercasing.
+
+Store titles look like `Sol Ring (250) [Warhammer 40,000]`,
+`Sol Ring (0213) (213) (MSC)`, `Counterspell [Strixhaven Mystical Archive]`.
+Normalization handles all of these. Note the catalog contains typos
+(`Sol RIng [Foundations]`) — lowercasing rescues that one, but exact matching is
+brittle to store-side spelling errors. Accept that.
 
 Flatten variants across all matched printings, discard unavailable, sort
 ascending by:
 
-1. **price** — always dominant
+1. **price** — `variant.price.amount`, always dominant
 2. **foil** — foil preferred; breaks exact price ties only
 3. **condition** — `["near mint", "lightly played", "moderately played",
    "heavily played", "damaged"]`, substring-matched case-insensitively; no match
@@ -189,6 +203,40 @@ ascending by:
 4. **rarity** — `["common", "uncommon", "rare", "mythic"]`; no match sorts last.
 
 Take the first.
+
+#### Where the sort fields actually live
+
+The v1 spec was wrong about foil. Corrected, all confirmed in the UCP response:
+
+| Field | Source | Notes |
+|---|---|---|
+| price | `variant.price.amount` | integer minor units |
+| availability | `variant.availability.available` | boolean |
+| condition | `variant.title` | substring match |
+| foil | `variant.title` | substring `"foil"` |
+| rarity | `product.tags` | `Common` / `Uncommon` / `Rare` / `Mythic` |
+
+**Foil is a product-level split**, not a variant option — the store lists foil
+and non-foil printings as separate products, each carrying all five conditions.
+It then surfaces the finish redundantly in three places, and the variant title
+format is **not consistent**:
+
+- `Sol Ring [Commander 2020]` → variants `Near Mint` … `Damaged`, tag `Normal`
+- `Sol RIng [Foundations]` → variants `Near Mint Foil` … , tag `Foil`
+- 481 of 750 sampled products → `Near Mint - Foil` (with a dash)
+
+Match the substring `"foil"` in `variant.title`, case-insensitively. Do not
+match the literal `"Near Mint Foil"` — it is only one of two forms in the
+catalog. The product tag `Foil`/`Normal` is a less reliable secondary signal
+(101 tagged `Foil` in a sample where 481 products had foil variants).
+
+**Rarity survives into UCP.** `product.tags` carries exactly the `RARITY_ORDER`
+vocabulary. Keep rarity in the sort. (`variant.description.html` also contains
+a `Rarity: Uncommon` string as a fallback, but the tag is cleaner.)
+
+Because foil is a product-level split and foil printings are near-universally
+priced above their non-foil twins, the foil tiebreak at rank 2 will almost never
+fire. Keep it; it costs nothing.
 
 ### Quantity
 
@@ -200,11 +248,20 @@ card is a miss. In practice this is a singleton format and counts are ~always 1.
 
 Mandatory output. A card is a miss if:
 
-- no exact name match
-- all matched variants unavailable
-- the add failed for any reason
-- **the input line failed to parse** — a bad parse counts as a miss and must not
-  be silently dropped to stderr the way `parse_moxfield.py` currently does
+- `no-match` — nothing available under that exact name. Sold out and never
+  carried are the same outcome; do not distinguish them
+- `error` — the search failed, or the cart rejected the line
+- `unparsed` — **the input line failed to parse.** A bad parse counts as a miss
+  and must not be silently dropped to stderr the way `parse_moxfield.py` used to
+
+stdout carries `<count> <name>`, undifferentiated — it exists to be pasted into
+Card Kingdom or Manapool. The exception is `unparsed`, which is echoed as the
+raw line: there is no trustworthy count to print, and inventing `1` would
+fabricate data. It will fail a bulk-entry paste, which is the correct signal.
+
+**If `create_cart` fails, the entire deck goes to stdout** — skipped basics
+included. Nothing was bought, so the whole list is still outstanding, and the
+buyer gets it all back rather than a list quietly missing the lands.
 
 ### Skip list
 
@@ -215,60 +272,117 @@ misses.
 Do not filter by deck section. Sideboard, maybeboard, considering — if a name
 comes down the pipe, it goes in the cart.
 
-### Rate limiting
+---
 
-`agents.md`: *"The MCP endpoint is rate-limited per IP. Back off on 429
-responses."* Implement real backoff. Sequential beats concurrent. This is a
-small local game store.
+## Browser handoff
 
-Batch wherever the API allows: `lookup_catalog` accepts multiple identifiers and
-`create_cart` accepts an array of line items, so the deck should be **one** cart
-call, not one per card.
+**Confirmed working.** `create_cart` returns a `continue_url`. Full response
+shape:
+
+```
+id           gid://shopify/Cart/hWNFc79V8g2V7IxHAjL5ikRl?key=…
+continue_url https://mothership-books-and-games-tx.myshopify.com/cart/c/…?key=…
+expires_at   2026-09-12T16:37:44Z          (30 days)
+currency     USD
+totals       [{type: subtotal, amount: 325}, {type: total, amount: 325}]
+line_items   [{id: gid://shopify/CartLine/…, item: {id, title, price, image_url}, quantity, totals}]
+messages     []
+```
+
+Opening `continue_url` in a browser was verified to carry the items: it 302s
+three times and lands on `https://mothershipatx.com/checkouts/cn/<token>` —
+`<title>Checkout - Mothership ATX</title>` — with the correct item and price
+rendered.
+
+Two things follow, and both matter:
+
+**1. It lands on checkout, not `/cart`.** We never call `create_checkout`; this
+is where Shopify's own handoff URL goes. Buyer approval for payment is still
+required and still happens in their browser. But do not describe this to a buyer
+as "your cart is ready" — they will be looking at a checkout page.
+
+**2. It does not touch the buyer's existing storefront cart.** Verified: after
+following `continue_url` with a cookie jar, `/cart.js` still reported
+`item_count: 0`. The agent cart is a separate server-side object with its own
+ID. Nothing pre-existing is clobbered, which is all the non-destructive
+requirement ever needed to mean.
+
+### The permalink alternative
+
+Every variant in a search response also carries `checkout_url`, a classic
+Shopify cart permalink (`/cart/<variant_id>:<qty>`). That form accepts
+comma-separated items, so a whole deck fits in one URL, and it lands on `/cart`
+rather than checkout.
+
+**Prefer `create_cart` anyway.** It is the better contract: a real server-side
+cart object with an ID, computed totals, per-line validation `messages`, and an
+explicit `expires_at`. The permalink is a URL you construct and hope about — no
+confirmation that a variant resolved, no totals, no way to verify the result
+short of loading the page.
+
+Keep the permalink in your back pocket for exactly one scenario: if landing the
+buyer on checkout instead of a cart page turns out to be a real UX problem. It
+is a legitimate mechanism — it is the same request a human clicking "add to
+cart" makes, at a store whose purpose is taking orders. It just isn't the
+cleaner tool, and we have the cleaner tool.
 
 ---
 
-## Existing code
+## Being a good citizen
 
-**`parse_moxfield.py`** — reads a Moxfield/MTGO/Arena plain-text export, emits
-`<count> <name>` lines. Handles section headers, `Nx` syntax, Arena `(SET) 123`
-suffixes, Moxfield `*F*` flags, `SB:` prefixes, `//` and `#` comments. Verified
-working. **Keep it**, either as a separate script or folded in. One change
-required: unparseable lines currently go to stderr and vanish; they must become
-misses.
+Mothership is a small local game store, not a hyperscaler. The MCP endpoint is
+rate-limited per IP and `agents.md` says to back off on 429.
 
-**`build_bookmarklet.py`** — the v0 solution. Generates a bookmarklet that
-scrapes `/search?q=` with `DOMParser` and POSTs to `/cart/add.js`. Works today.
+- **Sequential, never concurrent.** One search at a time.
+- **Real backoff** on 429 — exponential, with a ceiling, and honor `Retry-After`
+  if present.
+- **Do not paginate, do not retry.** Exactly one search per card, `limit: 50`.
+  See the payload table above; the bandwidth is nontrivial and it is theirs,
+  not ours.
+- **Do not re-run against production to test.** Cache a search response to disk
+  and develop the selection logic against the fixture. The catalog is not going
+  to change under you mid-afternoon.
+- **One `create_cart` per run.** Never one per card.
+- **Clean up test carts.** Abandoned carts are real rows in their store. Print
+  the cart id (`cart.py` does) so a test run can be cancelled afterward.
 
-**Not the v1 route.** It depends on theme-specific DOM selectors
-(`#product-grid li.grid__item`, `.card__heading a`) that break whenever the
-store changes themes, and the store publishes a real API with schemas instead.
-Prefer the contract.
-
-Useful as reference only:
-
-- the `CONDITION_ORDER` / `RARITY_ORDER` / `STRIP_BRACKETS` / `STRIP_PARENS`
-  config block — source of truth for the sort, except foil, which is new
-- the exact-match normalization logic
-
-It also contains a single-card mode that runs on a search results page. Dead. Do
-not port it.
+No 429 was hit during validation, but validation was a few dozen calls, not a
+few hundred. Assume a 100-card deck will find the limit.
 
 ---
 
-## Fallback
+## Code
 
-If UCP turns out to be closed — profile rejected, unknown platforms gated, or no
-browser handoff — the fallback is browser-side: resolve variant IDs through the
-read-only endpoints `agents.md` lists as open (`GET /search?q={query}&type=product`,
-`GET /products/{handle}.json`), then emit JS the buyer runs in their own browser
-to POST `/cart/add.js` in their own session.
+**`cart.py`** — the CLI. Reads stdin, writes the miss list to stdout and
+everything human-readable to stderr. Thin: parse, resolve, build, report.
 
-Note on robots.txt: it disallows `/cart/` for automated clients, which is why a
-Python process must not POST there. It does not govern a person clicking a
-bookmarklet in their own browser — that is a customer using the storefront. The
-fallback is legitimate; it is simply less durable than the API.
+**`mothership.py`** — the library. `resolve_cards()` takes `[(count, name)]` and
+returns `Resolution` objects; `build_cart()` takes those and returns a
+`CartResult`. No printing, no `sys.exit`, no module-level mutable state —
+progress goes through an optional `log` callable so the caller picks the
+destination. This is the layer the future Flask app imports.
 
-Report before adopting it. Do not fall back silently because UCP is more work.
+It does **not** implement `cancel_cart`. Cancelling test carts is a maintenance
+chore, done out of band; the tool itself has no business deleting carts.
+
+**`parse_moxfield.py`** — reads a Moxfield/MTGO/Arena plain-text export. Handles
+section headers, `Nx` syntax, Arena `(SET) 123` suffixes, Moxfield `*F*` flags,
+`SB:` prefixes, `//` and `#` comments. Kept as-is except for the one required
+change: `parse()` now returns `(cards, unparsed)` instead of printing skipped
+lines to stderr, so bad lines can become misses.
+
+**`build_bookmarklet.py`** — the v0 solution, superseded. Generates a bookmarklet
+that scrapes `/search?q=` with `DOMParser` and POSTs to `/cart/add.js`. It still
+works, but it depends on theme-specific DOM selectors
+(`#product-grid li.grid__item`, `.card__heading a`) that break whenever the store
+changes themes, and the store publishes a real API with schemas instead.
+
+Its `CONDITION_ORDER` / `RARITY_ORDER` / normalization config was validated
+against the live catalog and carried over intact. Its sort had no foil term; the
+port adds one. Its single-card mode is dead and was not ported.
+
+**`ucp-profile.json`** — unused. See
+[If you ever do want your own profile](#if-you-ever-do-want-your-own-profile).
 
 ---
 
@@ -283,12 +397,12 @@ Not requested. Do not build:
 - price ceilings, budget caps, or comparison against any reference price source
 - dry-run mode
 - clearing or mutating pre-existing cart contents
+- pagination past the first search page
+- a fallback path — UCP is open and works; there is nothing to fall back from
 
-## Report before coding
+## Still unknown
 
-1. Whether the hosted profile is accepted by the store.
-2. What `create_cart` returns and whether it hands off to a browser.
-3. Whether UCP catalog responses carry price / availability / condition / foil /
-   rarity per variant.
+Nothing blocking. One thing to watch during implementation:
 
-If any fails, say so and stop.
+**Rate limits.** No 429 observed in a few dozen calls. A 100-card deck is ~100
+sequential searches and ~50–85 MB. Find the ceiling, back off properly.
