@@ -68,7 +68,7 @@ def main():
     if all_misses:
         log(f"missed {len(all_misses)} (on stdout):")
         for resolution in all_misses:
-            log(f"  {resolution.name} -- {resolution.status}: {resolution.detail}")
+            log(resolution.name)
 
     for message in cart.messages:
         log(f"store message: {message}")
